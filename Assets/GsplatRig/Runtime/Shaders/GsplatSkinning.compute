@@ -1,0 +1,462 @@
+// SPDX-License-Identifier: MIT
+//
+// Phase 4 runtime skinning. Two kernels:
+//   DeformProxyVertices: LBS over up to 4 bone influences per proxy mesh vertex.
+//                        DQS is reserved for Phase 6 via #pragma multi_compile _ DQS_ENABLED.
+//   DeformGaussians:     per Gaussian, reconstructs world position + rotation from the
+//                        deformed host triangle. Result is written to the override buffers
+//                        consumed by GsplatRendererImpl (positions float3, rotations float4 wxyz).
+//
+// Coordinate frames:
+//   - Bind-pose proxy vertices and triangles live in proxy-mesh-local space.
+//   - Bone matrices uploaded by C# are already collapsed to proxy-mesh-local *output* space:
+//       boneMatrix[i] = (renderer.transform.worldToLocalMatrix)^-1 form not needed here;
+//       the binding builds them so that  v_proxy_deformed = sum_i w_i * (boneMatrix[i] * v_bind).
+//     For Stage A (identity bones, no Animator), boneMatrix[i] is just an identity 4x4 so the LBS
+//     reproduces the rest vertices verbatim.
+//   - _ProxyToScan (rigid 4x4) maps proxy-local -> scan(PLY)-local. The renderer's GameObject
+//     transform takes scan-local to world. We apply ProxyToScan as the *final* step in
+//     DeformGaussians, so the buffers the draw shader reads are in scan-local space exactly
+//     like the rest-pose buffers it would otherwise read.
+//
+// Quaternion conventions:
+//   - The Phase-3 blob stores restLocalRot as xyzw (Unity Quaternion field order). The C#
+//     binding uploads it verbatim as float4, so this kernel also reads xyzw.
+//   - The gsplat draw shader (Gsplat.hlsl::CalcCovariance) reads the rotation buffer as wxyz.
+//     This kernel re-packs to wxyz at write time. Search for `WXYZ` below.
+//   - Tangent-frame quaternion follows Unity's `Quaternion.LookRotation(forward=normal,
+//     upwards=tangent)` exactly, so it matches the C# baker math in GsplatRigBakerWindow.
+//
+// Phase 6 — Dual Quaternion Skinning (DQS):
+//   When compiled with DQS_ENABLED, DeformProxyVertices replaces position-only LBS with
+//   approximate dual quaternion blending (DLB), per Kavan et al. 2008 ("Geometric Skinning
+//   with Approximate Dual Quaternion Blending"). DQS preserves volume across twisting bones
+//   (elbows, shoulders, hips) where LBS produces the classic "candy wrapper" collapse, at
+//   the cost of mild volume gain on bent-but-straight limbs and slightly higher per-vertex
+//   ALU. DeformGaussians is unchanged — it consumes _DeformedVerts and is agnostic to how
+//   those verts were skinned.
+//
+//   Math (all xyzw quat order, matching the rest of this kernel):
+//
+//   1. Per non-zero influence k, decompose the proxy-mesh-local bone matrix M_k into
+//      (R_k, t_k): R_k via Shoemake matrix→quat on the upper-left 3x3 (safety-normalised),
+//      t_k from column 3. Build the unit dual quaternion:
+//          q_r,k = R_k
+//          q_d,k = 0.5 * (t_k as pure quat (t.x, t.y, t.z, 0)) ⊗ q_r,k
+//      where ⊗ is xyzw quaternion multiply (the kernel's qmul()).
+//
+//   2. ANTIPODAL CHECK — load-bearing. The DQ double-cover means q and -q represent the
+//      same rigid motion; naive sum across influences that disagree in sign produces a
+//      blend through zero (vertex pop / flip). Pivot to the first non-zero-weight bone's
+//      real part p = q_r,0. For each later influence k>0, if dot(p, q_r,k) < 0, negate
+//      BOTH q_r,k AND q_d,k before adding to the blend.
+//
+//   3. Linear blend (DLB) of the up-to-4 unit DQs by their LBS weights:
+//          b_r = sum_k w_k * q_r,k     (real part)
+//          b_d = sum_k w_k * q_d,k     (dual part)
+//      DLB is the cheap-but-non-constant-speed cousin of full DQ slerp; in practice for
+//      mesh skinning it's the standard.
+//
+//   4. Normalize: len = length(b_r); b_r /= len; b_d /= len.
+//
+//   5. Apply unit-DQ rigid transform to v in closed form (no intermediate matrix):
+//          v_rot = v + 2 * cross(b_r.xyz, cross(b_r.xyz, v) + b_r.w * v)
+//          t_eff = 2 * (b_r.w * b_d.xyz - b_d.w * b_r.xyz + cross(b_r.xyz, b_d.xyz))
+//          v' = v_rot + t_eff
+//      v_rot is the standard quat-rotation closed form; t_eff is the translation extracted
+//      from the dual part (derivable by reducing the DQ→affine matrix and reading column 3).
+//
+//   Limitations / known DQS failure modes:
+//   - Bulging on long straight bones that don't twist (mild). The Kavan et al. iterative
+//      DQS scaling step would correct this; deferred — it's its own milestone (Skinning
+//      Decomposition / corrective skin).
+//   - DQS assumes unit DQs going in. Non-rigid bone matrices (e.g. accidental scale leakage
+//      from the importer) will misbehave; the Shoemake rotation extraction silently treats
+//      such matrices as pure rotation. Phase 4 bone matrices are rigid by construction
+//      (worldToLocal * bone.localToWorld * bindPose) so this is theoretical for now.
+
+// Facial expression (face milestone):
+//   SMPL-X's expression is NOT a joint rotation — it is a per-vertex blendshape applied
+//   BEFORE skinning:
+//       v_shaped = v_rest + sum_k psi_k * E_k[v]      then LBS/DQS exactly as before
+//   so DeformGaussians needs no change at all: Gaussians are bound to proxy TRIANGLES, and
+//   they follow whatever those triangles' vertices do.
+//
+//   The basis is sparse (only ~970 of SMPL-X's 10475 vertices move more than 1 mm under any
+//   component), so instead of a per-vertex lookup the kernel takes a scatter list: index i of
+//   the sparse arrays names a vertex, and the offsets for its N components follow contiguously.
+//   Vertices absent from the list are, by construction, unaffected by expression.
+//
+//   The whole thing sits behind EXPRESSION_ENABLED. With the keyword off the compiled code is
+//   byte-identical to the body-only kernel — no extra buffer reads, no extra branch.
+//
+//   NOT modelled: SMPL-X's pose-corrective blendshapes (posedirs). The jaw joint has its own
+//   correctives in the real model; we skip them, as this kernel already does for every other
+//   joint. It shows up as slightly stiff lip corners at wide jaw angles.
+
+#pragma kernel DeformProxyVertices
+#pragma kernel DeformGaussians
+#pragma multi_compile _ DQS_ENABLED
+#pragma multi_compile _ EXPRESSION_ENABLED
+
+#if DQS_ENABLED
+// ---- DQS helpers (Phase 6, see header) --------------------------------------------------
+
+// xyzw quaternion multiply: returns a * b. Duplicate of qmul() defined later for the
+// DeformGaussians kernel — HLSL function visibility is declaration-order, so we need our
+// own copy here. Kept name-distinct to avoid future redefinition warnings.
+float4 dqs_qmul(float4 a, float4 b)
+{
+    return float4(
+        a.w * b.x + a.x * b.w + a.y * b.z - a.z * b.y,
+        a.w * b.y - a.x * b.z + a.y * b.w + a.z * b.x,
+        a.w * b.z + a.x * b.y - a.y * b.x + a.z * b.w,
+        a.w * b.w - a.x * b.x - a.y * b.y - a.z * b.z
+    );
+}
+
+// Shoemake matrix-to-quaternion on a generic 3x3 rotation (xyzw). Same branch-by-largest-
+// diagonal pattern as LookRotationQuat below, but accepts an arbitrary rotation matrix
+// instead of building one from forward+up. Safety-normalise the input columns at the call
+// site if you can't guarantee orthonormality.
+float4 MatrixToQuat3x3(float3 c0, float3 c1, float3 c2)
+{
+    // Columns indexed as m[col][row]. Matrix rows: row i, columns [c0.i, c1.i, c2.i].
+    float m00 = c0.x, m01 = c1.x, m02 = c2.x;
+    float m10 = c0.y, m11 = c1.y, m12 = c2.y;
+    float m20 = c0.z, m21 = c1.z, m22 = c2.z;
+
+    float trace = m00 + m11 + m22;
+    float4 q;
+    if (trace > 0.0)
+    {
+        float s = sqrt(trace + 1.0) * 2.0;
+        q.w = 0.25 * s;
+        q.x = (m21 - m12) / s;
+        q.y = (m02 - m20) / s;
+        q.z = (m10 - m01) / s;
+    }
+    else if (m00 > m11 && m00 > m22)
+    {
+        float s = sqrt(1.0 + m00 - m11 - m22) * 2.0;
+        q.w = (m21 - m12) / s;
+        q.x = 0.25 * s;
+        q.y = (m01 + m10) / s;
+        q.z = (m02 + m20) / s;
+    }
+    else if (m11 > m22)
+    {
+        float s = sqrt(1.0 + m11 - m00 - m22) * 2.0;
+        q.w = (m02 - m20) / s;
+        q.x = (m01 + m10) / s;
+        q.y = 0.25 * s;
+        q.z = (m12 + m21) / s;
+    }
+    else
+    {
+        float s = sqrt(1.0 + m22 - m00 - m11) * 2.0;
+        q.w = (m10 - m01) / s;
+        q.x = (m02 + m20) / s;
+        q.y = (m12 + m21) / s;
+        q.z = 0.25 * s;
+    }
+    return q;
+}
+
+// Decompose a rigid 4x4 bone matrix into a unit dual quaternion (xyzw real, xyzw dual).
+// M is assumed rigid (rotation + translation, no scale/shear) — true for Phase 4 bone
+// matrices, which are worldToLocal * bone.localToWorld * bindPose. Defensive normalisation
+// of the rotation columns guards against floating-point drift.
+void BoneMatrixToDualQuat(float4x4 M, out float4 q_real, out float4 q_dual)
+{
+    // Extract rotation columns. HLSL float4x4 is row-major from C# SetMatrix; M[row][col].
+    // So column j is (M[0][j], M[1][j], M[2][j]).
+    float3 c0 = normalize(float3(M[0][0], M[1][0], M[2][0]));
+    float3 c1 = normalize(float3(M[0][1], M[1][1], M[2][1]));
+    float3 c2 = normalize(float3(M[0][2], M[1][2], M[2][2]));
+    q_real = MatrixToQuat3x3(c0, c1, c2);
+
+    // Translation = column 3.
+    float3 t = float3(M[0][3], M[1][3], M[2][3]);
+
+    // Dual = 0.5 * (t as pure quat) ⊗ q_real, with t packed xyzw = (t.x, t.y, t.z, 0).
+    float4 t_pure = float4(t, 0.0);
+    q_dual = 0.5 * dqs_qmul(t_pure, q_real);
+}
+#endif // DQS_ENABLED
+
+// ---------------- DeformProxyVertices ----------------
+
+// Bind-pose vertices (proxy-mesh-local, length = _VertexCount).
+StructuredBuffer<float3> _RestVertices;
+
+// Padded-to-4 per-vertex weights. Layout: [v0_bone0, v0_bone1, v0_bone2, v0_bone3, v1_bone0, ...].
+// Inactive slots get weight 0 and boneIndex 0.
+StructuredBuffer<uint>  _BoneIndices4;   // length = _VertexCount * 4
+StructuredBuffer<float> _BoneWeights4;   // length = _VertexCount * 4
+
+// Final skin matrices in proxy-mesh-local space. Length = _BoneCount.
+StructuredBuffer<float4x4> _BoneMatrices;
+
+// Output: deformed vertex positions, proxy-mesh-local space. Length = _VertexCount.
+RWStructuredBuffer<float3> _DeformedVerts;
+
+uint _VertexCount;
+
+#if EXPRESSION_ENABLED
+// Dense vertex -> sparse slot map, length = _VertexCount. -1 means "no expression component
+// touches this vertex", which is true of ~9505 of SMPL-X's 10475 vertices. A dense int per
+// vertex is 42 KB and turns the sparse lookup into one coherent load, which is cheaper than
+// any search and far cheaper than storing the full dense basis.
+StructuredBuffer<int> _ExprVertSlot;
+
+// Per-slot, per-component offsets in proxy-mesh-local space, [slot * _ExprComponentCount + k].
+StructuredBuffer<float3> _ExprOffsets;
+
+// Current frame's expression coefficients psi, length = _ExprComponentCount.
+StructuredBuffer<float> _ExprCoeffs;
+
+uint _ExprComponentCount;
+#endif
+
+[numthreads(64, 1, 1)]
+void DeformProxyVertices(uint3 id : SV_DispatchThreadID)
+{
+    uint v = id.x;
+    if (v >= _VertexCount) return;
+
+    float3 vRest = _RestVertices[v];
+
+#if EXPRESSION_ENABLED
+    // Facial expression blendshape, applied BEFORE skinning so the skinned result carries it.
+    // v_shaped = v_rest + sum_k psi_k * E_k[v]
+    int slot = _ExprVertSlot[v];
+    if (slot >= 0)
+    {
+        uint eBase = (uint)slot * _ExprComponentCount;
+        for (uint k = 0; k < _ExprComponentCount; k++)
+            vRest += _ExprCoeffs[k] * _ExprOffsets[eBase + k];
+    }
+#endif
+
+    uint base = v * 4u;
+
+#if DQS_ENABLED
+    // ---- Dual Quaternion Skinning (DLB) -----------------------------------------------
+    // Per the header math block: per non-zero influence, decompose bone matrix to a unit
+    // dual quat; antipodal-flip relative to the first non-zero influence's real part;
+    // weighted-sum; normalize; apply to vRest in closed form.
+
+    float4 b_r = float4(0, 0, 0, 0);  // blended real
+    float4 b_d = float4(0, 0, 0, 0);  // blended dual
+    float4 pivot_r = float4(0, 0, 0, 0);
+    bool have_pivot = false;
+
+    [unroll] for (int k = 0; k < 4; k++)
+    {
+        float w = _BoneWeights4[base + k];
+        if (w == 0.0) continue;
+        uint bi = _BoneIndices4[base + k];
+        float4x4 M = _BoneMatrices[bi];
+
+        float4 q_r, q_d;
+        BoneMatrixToDualQuat(M, q_r, q_d);
+
+        if (!have_pivot)
+        {
+            pivot_r = q_r;
+            have_pivot = true;
+        }
+        else if (dot(pivot_r, q_r) < 0.0)
+        {
+            // Antipodal — flip both parts so this influence agrees with the pivot's
+            // double-cover hemisphere. Without this, blends through opposite-hemisphere
+            // bones collapse through zero and vertices pop / flip.
+            q_r = -q_r;
+            q_d = -q_d;
+        }
+
+        b_r += w * q_r;
+        b_d += w * q_d;
+    }
+
+    float3 acc;
+    if (!have_pivot)
+    {
+        // All weights zero — degenerate but possible if upstream forgot to normalise.
+        // Mirror the LBS path's behaviour: vertex stays at rest.
+        acc = vRest;
+    }
+    else
+    {
+        // Normalise. rsqrt(dot(b_r, b_r)) ~= 1 / length(b_r) for unit-DQ near-unit sums.
+        float invLen = rsqrt(max(dot(b_r, b_r), 1e-20));
+        b_r *= invLen;
+        b_d *= invLen;
+
+        // Apply unit-DQ rigid transform in closed form (avoids building a 3x3).
+        float3 v_rot = vRest
+            + 2.0 * cross(b_r.xyz, cross(b_r.xyz, vRest) + b_r.w * vRest);
+        float3 t_eff = 2.0 * (b_r.w * b_d.xyz
+                              - b_d.w * b_r.xyz
+                              + cross(b_r.xyz, b_d.xyz));
+        acc = v_rot + t_eff;
+    }
+#else
+    // ---- Linear Blend Skinning ---------------------------------------------------------
+    // With identity bone matrices this exactly reproduces vRest (assuming weights sum
+    // to 1 per vertex, which they do for any sane skinned mesh).
+    float3 acc = float3(0, 0, 0);
+    [unroll] for (int k = 0; k < 4; k++)
+    {
+        float w = _BoneWeights4[base + k];
+        if (w == 0.0) continue;
+        uint b = _BoneIndices4[base + k];
+        float4x4 M = _BoneMatrices[b];
+        // Position-only LBS: rotate+translate vRest into bone's deformed frame.
+        float3 vDef = mul(M, float4(vRest, 1.0)).xyz;
+        acc += w * vDef;
+    }
+#endif
+
+    _DeformedVerts[v] = acc;
+}
+
+// ---------------- DeformGaussians --------------------
+
+// Triangle indices (length = _TriangleCount * 3).
+StructuredBuffer<uint> _Triangles;
+
+// Per-Gaussian binding (length = _GaussianCount).
+StructuredBuffer<uint>   _GTriIndex;
+StructuredBuffer<float2> _GBary;
+StructuredBuffer<float>  _GNormalOffset;
+StructuredBuffer<float4> _GRestLocalRot;   // xyzw
+
+// Deformed proxy vertices written by DeformProxyVertices.
+StructuredBuffer<float3> _DeformedVertsIn;
+
+// Outputs consumed by the gsplat draw shader via GsplatRendererImpl.SetExternalBuffers.
+RWStructuredBuffer<float3> _DeformedPositions;
+RWStructuredBuffer<float4> _DeformedRotations;   // wxyz, see header
+
+uint _GaussianCount;
+
+// ProxyToScan: rigid 4x4 that maps a point in proxy-mesh-local space to scan(PLY)-local space.
+// Decomposed on CPU into rotation + translation; we apply the rotation to quaternions and the
+// full matrix to positions. Storing both keeps the kernel cheap (no per-Gaussian matrix-to-quat).
+float4x4 _ProxyToScan;
+float4   _ProxyToScanRot;   // xyzw — rotation part of _ProxyToScan, packed for quat composition
+
+// xyzw quaternion multiply: returns a * b.
+float4 qmul(float4 a, float4 b)
+{
+    return float4(
+        a.w * b.x + a.x * b.w + a.y * b.z - a.z * b.y,
+        a.w * b.y - a.x * b.z + a.y * b.w + a.z * b.x,
+        a.w * b.z + a.x * b.y - a.y * b.x + a.z * b.w,
+        a.w * b.w - a.x * b.x - a.y * b.y - a.z * b.z
+    );
+}
+
+// Mirror of UnityEngine.Quaternion.LookRotation(forward, upwards) in Unity left-handed Y-up.
+// Build the rotation matrix with columns [right, up, forward] where
+//   forward = normalize(forward_dir)
+//   right   = normalize(cross(up_dir, forward))
+//   up      = cross(forward, right)
+// then matrix-to-quaternion (Shoemake). Returns xyzw.
+float4 LookRotationQuat(float3 forward_dir, float3 up_dir)
+{
+    float3 f = normalize(forward_dir);
+    float3 r = normalize(cross(up_dir, f));
+    float3 u = cross(f, r);
+
+    // Rotation matrix columns: r, u, f. m[row][col].
+    // Shoemake's branch-by-largest-diagonal for numerical stability.
+    float m00 = r.x, m01 = u.x, m02 = f.x;
+    float m10 = r.y, m11 = u.y, m12 = f.y;
+    float m20 = r.z, m21 = u.z, m22 = f.z;
+
+    float trace = m00 + m11 + m22;
+    float4 q;
+    if (trace > 0.0)
+    {
+        float s = sqrt(trace + 1.0) * 2.0;       // s = 4 * qw
+        q.w = 0.25 * s;
+        q.x = (m21 - m12) / s;
+        q.y = (m02 - m20) / s;
+        q.z = (m10 - m01) / s;
+    }
+    else if (m00 > m11 && m00 > m22)
+    {
+        float s = sqrt(1.0 + m00 - m11 - m22) * 2.0;   // s = 4 * qx
+        q.w = (m21 - m12) / s;
+        q.x = 0.25 * s;
+        q.y = (m01 + m10) / s;
+        q.z = (m02 + m20) / s;
+    }
+    else if (m11 > m22)
+    {
+        float s = sqrt(1.0 + m11 - m00 - m22) * 2.0;   // s = 4 * qy
+        q.w = (m02 - m20) / s;
+        q.x = (m01 + m10) / s;
+        q.y = 0.25 * s;
+        q.z = (m12 + m21) / s;
+    }
+    else
+    {
+        float s = sqrt(1.0 + m22 - m00 - m11) * 2.0;   // s = 4 * qz
+        q.w = (m10 - m01) / s;
+        q.x = (m02 + m20) / s;
+        q.y = (m12 + m21) / s;
+        q.z = 0.25 * s;
+    }
+    return q;
+}
+
+[numthreads(64, 1, 1)]
+void DeformGaussians(uint3 id : SV_DispatchThreadID)
+{
+    uint g = id.x;
+    if (g >= _GaussianCount) return;
+
+    uint t = _GTriIndex[g];
+    uint i0 = _Triangles[t * 3u + 0u];
+    uint i1 = _Triangles[t * 3u + 1u];
+    uint i2 = _Triangles[t * 3u + 2u];
+
+    float3 v0 = _DeformedVertsIn[i0];
+    float3 v1 = _DeformedVertsIn[i1];
+    float3 v2 = _DeformedVertsIn[i2];
+
+    // Tangent frame — matches GsplatRigBakerWindow.BuildTangentFrame exactly:
+    //   normal  = normalize(cross(e1, e2))
+    //   tangent = normalize(e1), re-orthogonalised against normal
+    float3 e1 = v1 - v0;
+    float3 e2 = v2 - v0;
+    float3 nrm = normalize(cross(e1, e2));
+    float3 tan = normalize(e1);
+    float3 bin = normalize(cross(nrm, tan));
+    tan = normalize(cross(bin, nrm));   // re-orthogonalise
+
+    // Reconstruct position in proxy space: bary is (u, v); w = 1 - u - v is implicit since
+    // we stored the unclamped bary as α along e1 and β along e2 (see baker comment).
+    float2 uv = _GBary[g];
+    float3 onTri = v0 + e1 * uv.x + e2 * uv.y;
+    float off = _GNormalOffset[g];
+    float3 pProxy = onTri + nrm * off;
+
+    // Compose deformed rotation: tangentFrame_deformed * restLocalRot (xyzw composition).
+    float4 tfq = LookRotationQuat(nrm, tan);
+    float4 rl  = _GRestLocalRot[g];           // xyzw
+    float4 rProxy = qmul(tfq, rl);            // xyzw
+
+    // Apply ProxyToScan to land back in scan(PLY)-local space, which is what the gsplat
+    // draw shader expects via the renderer's transform.
+    float3 pScan = mul(_ProxyToScan, float4(pProxy, 1.0)).xyz;
+    float4 rScan = qmul(_ProxyToScanRot, rProxy);   // xyzw
+
+    // WXYZ: draw shader (Gsplat.hlsl::CalcCovariance) reads the rotation float4 as wxyz.
+    _DeformedPositions[g] = pScan;
+    _DeformedRotations[g] = float4(rScan.w, rScan.x, rScan.y, rScan.z);
+}

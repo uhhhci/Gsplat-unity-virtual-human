@@ -1,0 +1,111 @@
+﻿// Originated from the GaussianSplatHDRPPass in aras-p/UnityGaussianSplatting by Aras Pranckevičius
+// https://github.com/aras-p/UnityGaussianSplatting/blob/main/package/Runtime/GaussianSplatHDRPPass.cs
+// Copyright (c) 2023 Aras Pranckevičius
+// Modified by Yize Wu
+// Copyright (c) 2025 Yize Wu
+// Modified by Ke Li
+// Copyright (c) 2026 Ke Li
+
+#if GSPLAT_ENABLE_URP
+
+using UnityEngine;
+using UnityEngine.Rendering;
+using UnityEngine.Rendering.Universal;
+#if UNITY_6000_0_OR_NEWER
+using UnityEngine.Rendering.RenderGraphModule;
+#endif
+
+namespace Gsplat
+{
+    class GsplatURPFeature : ScriptableRendererFeature
+    {
+        class GsplatRenderPass : ScriptableRenderPass
+        {
+#if UNITY_6000_0_OR_NEWER
+            class PassData
+            {
+                public Camera Camera;
+            }
+
+            public override void RecordRenderGraph(RenderGraph renderGraph, ContextContainer frameData)
+            {
+                var universalCameraData = frameData.Get<UniversalCameraData>();
+                Camera cam = universalCameraData.camera;
+
+                // Skip sorting for non-game cameras
+                if (cam.cameraType == CameraType.Preview || cam.cameraType == CameraType.Reflection)
+                    return;
+
+                using var builder = renderGraph.AddUnsafePass(GsplatSorter.k_PassName, out PassData passData);
+                passData.Camera = cam;
+
+                builder.AllowPassCulling(false);
+                
+                builder.SetRenderFunc(static (PassData data, UnsafeGraphContext context) =>
+                {
+                    var cmd = CommandBufferHelpers.GetNativeCommandBuffer(context.cmd);
+                    
+                    // Dispatch the Sort
+                    GsplatSorter.Instance.DispatchSort(cmd, data.Camera);
+                    
+                    // Use AllGPUOperations to catch the Compute Shader completion
+                    GraphicsFence fence = cmd.CreateGraphicsFence(GraphicsFenceType.AsyncQueueSynchronisation, SynchronisationStageFlags.AllGPUOperations);
+                    cmd.WaitOnAsyncGraphicsFence(fence, SynchronisationStageFlags.VertexProcessing);
+                });
+            }
+#else
+            // Fallback for older Unity versions
+            public CommandBuffer CommandBuffer;
+            public override void Execute(ScriptableRenderContext context, ref RenderingData renderingData)
+            {
+                var cam = renderingData.cameraData.camera;
+                if (cam.cameraType == CameraType.Preview || cam.cameraType == CameraType.Reflection)
+                    return;
+
+                GsplatSorter.Instance.DispatchSort(CommandBuffer, cam);
+                
+                // Fixed Barrier for Legacy path
+                GraphicsFence fence = CommandBuffer.CreateGraphicsFence(GraphicsFenceType.AsyncQueueSynchronisation, SynchronisationStageFlags.AllGPUOperations);
+                CommandBuffer.WaitOnAsyncGraphicsFence(fence, SynchronisationStageFlags.VertexProcessing);
+
+                context.ExecuteCommandBuffer(CommandBuffer);
+            }
+#endif
+        }
+
+        GsplatRenderPass m_pass;
+        bool m_hasGsplats;
+
+        public override void Create()
+        {
+            // TIMING: Run after opaques to ease GPU queue pressure
+            m_pass = new GsplatRenderPass { renderPassEvent = RenderPassEvent.AfterRenderingOpaques };
+        }
+
+        public override void OnCameraPreCull(ScriptableRenderer renderer, in CameraData cameraData)
+        {
+            m_hasGsplats = GsplatSorter.Instance.GatherGsplatsForCamera(cameraData.camera);
+#if !UNITY_6000_0_OR_NEWER
+            m_pass.CommandBuffer ??= new CommandBuffer { name = "SortGsplats" };
+            m_pass.CommandBuffer.Clear();
+#endif
+        }
+
+        public override void AddRenderPasses(ScriptableRenderer renderer, ref RenderingData renderingData)
+        {
+            if (GsplatSorter.Instance.Valid && GsplatSettings.Instance.Valid && m_hasGsplats)
+                renderer.EnqueuePass(m_pass);
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+#if !UNITY_6000_0_OR_NEWER
+            m_pass.CommandBuffer?.Dispose();
+            m_pass.CommandBuffer = null;
+#endif
+            m_pass = null;
+        }
+    }
+}
+
+#endif

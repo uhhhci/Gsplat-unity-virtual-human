@@ -1,0 +1,21 @@
+%YAML 1.1
+%TAG !u! tag:unity3d.com,2011:
+--- !u!114 &11400000
+MonoBehaviour:
+  m_ObjectHideFlags: 0
+  m_CorrespondingSourceObject: {fileID: 0}
+  m_PrefabInstance: {fileID: 0}
+  m_PrefabAsset: {fileID: 0}
+  m_GameObject: {fileID: 0}
+  m_Enabled: 1
+  m_EditorHideFlags: 0
+  m_Script: {fileID: 11500000, guid: eb1517ae026c4a389826b8a8cdb5c2e0, type: 3}
+  m_Name: GsplatSettings
+  m_EditorClassIdentifier: 
+  Shader: {fileID: 4800000, guid: 37be4d9e326b8db49996c5c89f7854dd, type: 3}
+  ComputeShader: {fileID: 7200000, guid: 0aa082656a496ff4f82ecc9d720802b8, type: 3}
+  CompositeSort: 1
+  CompositeShader: {fileID: 4800000, guid: 2fc4ff87fa1430b4ba28ba6528f53b65, type: 3}
+  GatherShader: {fileID: 7200000, guid: b1a2f3608750f0c48b077e7bc3fd1e4b, type: 3}
+  SplatInstanceSize: 128
+  ShowImportErrors: 1

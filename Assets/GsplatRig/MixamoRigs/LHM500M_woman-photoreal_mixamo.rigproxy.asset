@@ -1,0 +1,73 @@
+%YAML 1.1
+%TAG !u! tag:unity3d.com,2011:
+--- !u!114 &11400000
+MonoBehaviour:
+  m_ObjectHideFlags: 0
+  m_CorrespondingSourceObject: {fileID: 0}
+  m_PrefabInstance: {fileID: 0}
+  m_PrefabAsset: {fileID: 0}
+  m_GameObject: {fileID: 0}
+  m_Enabled: 1
+  m_EditorHideFlags: 0
+  m_Script: {fileID: 11500000, guid: 86375029bd1a63b4197b83f90f2dd676, type: 3}
+  m_Name: LHM500M_woman-photoreal_mixamo.rigproxy
+  m_EditorClassIdentifier: Assembly-CSharp::Gsplat.Rig.RigProxyAsset
+  Source: 1
+  SourceAssetPath: Assets/GsplatRig/RigSources/LHM500M_woman-photoreal/LHM500M_woman-photoreal_proxy.fbx
+  VertexCount: 18612
+  TriangleCount: 37400
+  BoneCount: 28
+  WeightEntryCount: 42870
+  BoneNames:
+  - mixamorig:LeftUpLeg
+  - mixamorig:LeftLeg
+  - mixamorig:LeftFoot
+  - mixamorig:RightUpLeg
+  - mixamorig:RightLeg
+  - mixamorig:RightFoot
+  - mixamorig:RightToeBase
+  - mixamorig:RightHandIndex1
+  - mixamorig:RightHandIndex2
+  - mixamorig:RightHandIndex3
+  - mixamorig:RightHand
+  - mixamorig:LeftToeBase
+  - mixamorig:LeftHand
+  - mixamorig:LeftHandIndex1
+  - mixamorig:LeftHandIndex2
+  - mixamorig:LeftForeArm
+  - mixamorig:LeftHandIndex3
+  - mixamorig:RightForeArm
+  - mixamorig:Hips
+  - mixamorig:RightArm
+  - mixamorig:LeftArm
+  - mixamorig:Head
+  - mixamorig:RightShoulder
+  - mixamorig:Spine1
+  - mixamorig:Spine2
+  - mixamorig:Spine
+  - mixamorig:Neck
+  - mixamorig:LeftShoulder
+  ParentIndices: 120000000000000001000000120000000300000004000000050000000a000000070000000800000011000000020000000f0000000c0000000d000000140000000e00000013000000ffffffff160000001b0000001a000000180000001900000017000000120000001800000018000000
+  HumanoidAvatar: {fileID: 9000000, guid: 8332c5254c0e0ee4184e91b1c43da6c5, type: 3}
+  HasProxyToScanHint: 1
+  ProxyToScanHint:
+    e00: 0.9979578
+    e01: 0.007437238
+    e02: 0.00469504
+    e03: -0.0014446443
+    e10: -0.007431836
+    e11: 0.9979682
+    e12: -0.0011647
+    e13: -0.00051393156
+    e20: -0.004703587
+    e21: 0.0011296918
+    e22: 0.99798477
+    e23: -0.00031708545
+    e30: 0
+    e31: 0
+    e32: 0
+    e33: 1
+  ExpressionComponentCount: 0
+  ExpressionVertCount: 0
+  ExpressionMaxDisplacement: 0
+  DataBlob: {fileID: 4900000, guid: 38fbf5c1242e57f49959d9042cccfb8d, type: 3}

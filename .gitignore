@@ -1,0 +1,46 @@
+# Unity generated
+[Ll]ibrary/
+[Tt]emp/
+[Oo]bj/
+[Bb]uild/
+[Bb]uilds/
+[Ll]ogs/
+[Uu]serSettings/
+[Mm]emoryCaptures/
+sysinfo.txt
+crashlytics-build.properties
+
+# IDE / build. Unity 6 writes a .slnx alongside the old .sln, and only the latter is on the
+# canonical Unity .gitignore -- so the new one shows up as an untracked file on first open.
+*.csproj
+*.sln
+*.slnx
+*.suo
+*.user
+*.userprefs
+*.pidb
+*.booproj
+.vs/
+.idea/
+.vscode/
+
+# Build artifacts. The release .unitypackage duplicates every file already tracked here, so it
+# belongs on a GitHub release rather than in git history.
+*.unitypackage
+*.apk
+*.aab
+*.app
+
+# SMPL-X: the model files are licensed per user and the fits you produce are derivatives of them.
+# Neither belongs in a public fork.
+**/smplx_fit/models_smplx_v1_1/
+**/smplx_fit/Fits/
+**/smplx_fit/.venv/
+**/poisson_extract/.venv/
+__pycache__/
+
+# OS
+.DS_Store
+Thumbs.db
+
+# github_teaser.gif is tracked deliberately -- the README embeds it.

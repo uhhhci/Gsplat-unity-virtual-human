@@ -1,0 +1,138 @@
+// Gathers every active GsplatRenderer's Gaussians into one set of shared, WORLD-SPACE buffers so
+// that a single global radix sort can order them against each other.
+//
+// Without this, each renderer is sorted and drawn independently and Unity's transparent queue
+// decides inter-object order by distance to each draw call's bounds centre — which puts one whole
+// object in front of another at every pixel. That approximation only holds while the objects'
+// bounds are disjoint; it fails as soon as a figure stands inside an environment's bounds.
+//
+// One dispatch per object, so every per-object parameter (model matrix, SH degree)
+// stays a plain compute uniform. The kernel reproduces exactly what Gsplat.shader's vertex stage
+// used to do per object, in the same order:
+//     base colour -> SH evaluation -> clamp -> optional gamma->linear
+// leaving the composited draw shader with nothing to do but project.
+//
+// Copyright (c) 2026 Ke Li
+// SPDX-License-Identifier: MIT
+
+#pragma kernel GatherSplats
+#pragma use_dxc
+
+#include "GsplatCommon.hlsl"
+
+#define GROUP_SIZE 256
+#define GAMMA_TO_LINEAR(c) ((c) * ((c) * ((c) * 0.305306011 + 0.682171111) + 0.012522878))
+
+// ---- source: the object being gathered ----
+StructuredBuffer<float3> _SrcPosition;   // may be a skinning pass's deformed buffer
+StructuredBuffer<float3> _SrcScale;
+StructuredBuffer<float4> _SrcRotation;   // may be a skinning pass's deformed buffer
+StructuredBuffer<float4> _SrcColor;
+StructuredBuffer<float3> _SrcSH;         // dummy 1-element buffer when the asset has no SH
+
+// ---- destination: shared across every object ----
+RWStructuredBuffer<float3> _DstPosition; // world space
+RWStructuredBuffer<float3> _DstCovA;     // world-space covariance, upper triangle row 0
+RWStructuredBuffer<float3> _DstCovB;     // world-space covariance, rows 1-2
+RWStructuredBuffer<float4> _DstColor;    // fully shaded, ready to blend
+
+float4x4 _GObjectToWorld;
+// float4 rather than float3: SetComputeVectorParam always writes four floats, which would spill
+// past a float3 uniform into whatever the compiler packed after it.
+float4 _GCameraPositionWS;
+uint _GSrcCount;
+uint _GDstOffset;
+int _GSHCoeffs;      // 0, 3, 8 or 15 — coefficients per splat in _SrcSH
+int _GSHDegree;      // already capped to the asset's SH bands on the C# side
+int _GGammaToLinear;
+
+// Same evaluation as Gsplat.hlsl's EvalSH, but with the band count as a uniform instead of a
+// compile-time keyword, so all four SH variants share one kernel. Every branch is uniform.
+float3 EvalSHBuffer(uint baseIdx, float3 dir, int degree)
+{
+    if (degree <= 0)
+        return float3(0, 0, 0);
+
+    float x = dir.x;
+    float y = dir.y;
+    float z = dir.z;
+
+    float3 sh0 = _SrcSH[baseIdx + 0];
+    float3 sh1 = _SrcSH[baseIdx + 1];
+    float3 sh2 = _SrcSH[baseIdx + 2];
+
+    float3 result = SH_C1 * (-sh0 * y + sh1 * z - sh2 * x);
+    if (degree == 1)
+        return result;
+
+    float xx = x * x;
+    float yy = y * y;
+    float zz = z * z;
+    float xy = x * y;
+    float yz = y * z;
+    float xz = x * z;
+
+    result = result + (
+        _SrcSH[baseIdx + 3] * (SH_C2_0 * xy) +
+        _SrcSH[baseIdx + 4] * (SH_C2_1 * yz) +
+        _SrcSH[baseIdx + 5] * (SH_C2_2 * (2.0 * zz - xx - yy)) +
+        _SrcSH[baseIdx + 6] * (SH_C2_3 * xz) +
+        _SrcSH[baseIdx + 7] * (SH_C2_4 * (xx - yy))
+    );
+
+    if (degree == 2)
+        return result;
+
+    result = result + (
+        _SrcSH[baseIdx + 8] * (SH_C3_0 * y * (3.0 * xx - yy)) +
+        _SrcSH[baseIdx + 9] * (SH_C3_1 * xy * z) +
+        _SrcSH[baseIdx + 10] * (SH_C3_2 * y * (4.0 * zz - xx - yy)) +
+        _SrcSH[baseIdx + 11] * (SH_C3_3 * z * (2.0 * zz - 3.0 * xx - 3.0 * yy)) +
+        _SrcSH[baseIdx + 12] * (SH_C3_4 * x * (4.0 * zz - xx - yy)) +
+        _SrcSH[baseIdx + 13] * (SH_C3_5 * z * (xx - yy)) +
+        _SrcSH[baseIdx + 14] * (SH_C3_6 * x * (xx - 3.0 * yy))
+    );
+
+    return result;
+}
+
+[numthreads(GROUP_SIZE, 1, 1)]
+void GatherSplats(uint3 tid : SV_DispatchThreadID)
+{
+    uint i = tid.x;
+    if (i >= _GSrcCount)
+        return;
+
+    float3 center = _SrcPosition[i];
+    float3 scales = _SrcScale[i];
+    float4 rotation = _SrcRotation[i];
+    float4 color = _SrcColor[i];
+    color.rgb = color.rgb * SH_C0 + 0.5;
+
+    float3 posWS = mul(_GObjectToWorld, float4(center, 1.0)).xyz;
+
+    if (_GSHCoeffs > 0 && _GSHDegree > 0)
+    {
+        // Gsplat.shader evaluates SH along normalize(mul(center.view, (float3x3)modelView)), which
+        // is M^T * (world position - camera position): the view direction expressed in object space.
+        // mul(rowVector, matrix) is matrix^T * rowVector, so this is the same expression.
+        float3 dir = normalize(mul(posWS - _GCameraPositionWS.xyz, (float3x3)_GObjectToWorld));
+        color.rgb += EvalSHBuffer(i * (uint)_GSHCoeffs, dir, _GSHDegree);
+    }
+
+    color.rgb = max(color.rgb, float3(0, 0, 0));
+    if (_GGammaToLinear != 0)
+        color.rgb = GAMMA_TO_LINEAR(color.rgb);
+
+    // Fold the object transform into the 3D covariance rather than carrying a per-splat model
+    // matrix: Vrk_world = (M3 * M) * (M3 * M)^T. Handles non-uniform object scale for free, and
+    // lets the composited draw shader use UNITY_MATRIX_V alone as its modelView.
+    float3x3 M = mul((float3x3)_GObjectToWorld, CalcCovarianceMatrix(rotation, scales));
+    SplatCovariance cov = PackCovariance(mul(M, transpose(M)));
+
+    uint o = _GDstOffset + i;
+    _DstPosition[o] = posWS;
+    _DstCovA[o] = cov.covA;
+    _DstCovB[o] = cov.covB;
+    _DstColor[o] = color;
+}

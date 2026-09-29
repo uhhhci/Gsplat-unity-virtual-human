@@ -1,0 +1,9 @@
+{
+  "name": "de.uhh.hci.gsplat-unity",
+  "displayName": "Gsplat Unity",
+  "version": "1.0.0",
+  "description": "3D Gaussian Splatting renderer for Unity. Imports INRIA-format PLY, sorts on the GPU, and draws every splat in the scene in a single unified pass.",
+  "author": "Ke Li",
+  "license": "MIT",
+  "unity": "2021.3"
+}
