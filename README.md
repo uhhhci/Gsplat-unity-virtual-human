@@ -2,7 +2,20 @@
 
 ![Teaser](teaser.gif)
 
+## Table of Contents
 
+- [Licences](#licences)
+- [What is in the box](#what-is-in-the-box)
+- [Quick start](#quick-start)
+- [How the rigging works](#how-the-rigging-works)
+- [Making your own figure](#making-your-own-figure)
+- [Sample content and provenance](#sample-content-and-provenance)
+- [The SMPL-X path](#the-smpl-x-path)
+- [Known limitations](#known-limitations)
+- [Notice](#notice)
+- [Acknowledgement](#acknowledgement)
+- [Citation](#citation)
+- [Contact](#contact)
 
 ## Licences
 
